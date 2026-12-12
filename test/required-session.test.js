@@ -83,7 +83,18 @@ test('received IDs are connection-local replies, never pubsub topics', async () 
   globalThis.pubsub.subscribe(id, handler)
   try {
     for (const key of ['a','b']) { client.connect(key, 'test'); peers[key].emit('connect') }
-    const emit = (key, byte) => peers[key].emit('data', JSON.stringify({ id, size: 1, chunk: [byte] }))
+    const emit = (key, byte) => {
+      const name = new TextEncoder().encode(id)
+      const frame = new Uint8Array(21 + name.length)
+      const view = new DataView(frame.buffer)
+      frame[0] = 1
+      view.setUint32(2, 1, true)
+      view.setUint32(10, 1, true)
+      view.setUint16(18, name.length, true)
+      frame.set(name, 20)
+      frame[frame.length - 1] = byte
+      peers[key].emit('data', frame)
+    }
     const response = peers.a.request(Uint8Array.of(9), id)
     emit('b', 1); emit('a', 2); emit('a', 3)
     assert.deepEqual(await response, Uint8Array.of(2))
