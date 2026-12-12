@@ -45,6 +45,7 @@ globalThis.pubsub.subscribe('peer:connected', async peerId => {
     process.exit(0)
   } catch (error) { console.error(error); process.exit(1) }
 })
-if (id === 'auto-b') globalThis.pubsub.subscribe('auto-test', ({ from }) => {
+if (id === 'auto-b') globalThis.pubsub.subscribe('peer:data', ({ from, id }) => {
+  if (id !== 'auto-test') return
   client.getPeer(from).send(new Uint8Array([8, 9]), 'auto-test')
 })

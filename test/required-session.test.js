@@ -48,6 +48,48 @@ test('wrong peer or namespace cannot authenticate', async () => {
     assert.equal(gate.authenticated, false)
   }
 })
+
+test('slow writes stay ordered; a failed write closes the session', async () => {
+  const { gate, failures } = fixture()
+  await gate.start()
+  const records = []
+  let resume
+  const blocked = new Promise(resolve => { resume = resolve })
+  const a = gate.send(Uint8Array.of(1), 'first', async () => {
+    records.push('start'); await blocked; records.push('end')
+  })
+  const b = gate.send(Uint8Array.of(2), 'second', () => { records.push('second') })
+  await tick()
+  assert.deepEqual(records, ['start'])
+  resume()
+  await Promise.all([a, b])
+  assert.deepEqual(records, ['start', 'end', 'second'])
+  await assert.rejects(gate.send(Uint8Array.of(3), 'third', async () => { throw Error('write failed') }))
+  assert.equal(failures.length, 1)
+  assert.equal(gate.authenticated, false)
+})
+
+test('received IDs are connection-local replies, never pubsub topics', async () => {
+  const peers = {}
+  const client = new Client({ peerId: 'local', ...namespace, stars: [], transport: { kind: 'webrtc' },
+    testHooks: { skipInit: true, allowConnectWithoutStar: true, createPeer({ peerId }) {
+      return peers[peerId] = Object.assign(new EventEmitter(), { peerId, initiator: true,
+        connected: true, bw: { down: 0 }, channelName: 'test', signal() {}, send() {},
+        destroy() { this.connected = false; this.emit('close') } })
+    } } })
+  const id = 'internal-event'
+  let published = false
+  const handler = () => { published = true }
+  globalThis.pubsub.subscribe(id, handler)
+  try {
+    for (const key of ['a','b']) { client.connect(key, 'test'); peers[key].emit('connect') }
+    const emit = (key, byte) => peers[key].emit('data', JSON.stringify({ id, size: 1, chunk: [byte] }))
+    const response = peers.a.request(Uint8Array.of(9), id)
+    emit('b', 1); emit('a', 2); emit('a', 3)
+    assert.deepEqual(await response, Uint8Array.of(2))
+    assert.equal(published, false)
+  } finally { globalThis.pubsub.unsubscribe(id, handler); await client.close() }
+})
 test('plaintext, oversized data and unauthenticated traffic fail closed', async () => {
   const first = fixture()
   first.gate.receive(Uint8Array.of(1), 'app', () => assert.fail('plaintext delivered'))

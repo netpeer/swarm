@@ -45,7 +45,7 @@ export class RequiredSession {
   get authenticated() { return this.#authenticated && !this.#closed }
 
   constructor(config: RequiredSecurity, localPeerId: string, remotePeerId: string, namespace: Namespace,
-    private sendRaw: (data: Uint8Array, id: string) => void,
+    private sendRaw: (data: Uint8Array, id: string) => void | Promise<void>,
     private fail: (error: Error) => void, timeout = 10000) {
     assertRequiredSecurity(config)
     const snapshot = Object.freeze({ ...namespace })
@@ -53,7 +53,8 @@ export class RequiredSession {
       sendHandshake: frame => {
         if (this.#closed) throw new Error('Session is closed')
         this.#bytes(frame, 32768)
-        this.sendRaw(frame, HANDSHAKE_ID)
+        const write = this.#outgoing.then(() => this.sendRaw(frame, HANDSHAKE_ID))
+        this.#outgoing = write.catch(error => this.#abort(error))
       } })
     this.#timer = setTimeout(() => this.#abort(new Error('PQ session authentication timed out')), timeout)
     const closed = new Promise<never>((_, reject) => { this.#rejectClosed = reject })
