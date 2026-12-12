@@ -64,6 +64,14 @@ test('authentication timeout rejects startup rather than retaining a live sessio
   await assert.rejects(gate.start(), /closed/)
   assert.equal(gate.authenticated, false); assert.equal(destroyed.length, 1)
 })
+
+test('duplicate transport-connect notifications start the protocol only once', async () => {
+  let starts = 0
+  const { gate } = fixture({ start() { starts++ } })
+  await Promise.all([gate.start(), gate.start()])
+  assert.equal(starts, 1)
+  gate.destroy()
+})
 test('secure framing rejects JSON, truncated or oversized frames before allocating assemblies', () => {
   const frames = new SessionFrames(() => assert.fail('unexpected timeout'))
   for (const input of ['{}', {}, new Uint8Array(4), new Uint8Array(70000), new Uint8Array(32)])

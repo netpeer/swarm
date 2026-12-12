@@ -1,3 +1,4 @@
+import { HANDSHAKE_ID } from './required-session.js'
 // Bounded binary-only reassembly before any session provider sees a frame.
 export class SessionFrames {
   #pending = new Map<string, { size: number; count: number; chunks: Map<number, Uint8Array>; timer: ReturnType<typeof setTimeout> }>()
@@ -13,6 +14,7 @@ export class SessionFrames {
       count < 1 || count > 2048 || index >= count || idLength < 1 || idLength > 1024 || 20 + idLength >= bytes.length)
       throw new Error('Invalid secure frame header')
     const id = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(20, 20 + idLength))
+    if (id === HANDSHAKE_ID && size > 32768) throw new Error('Oversized secure handshake')
     const chunk = bytes.subarray(20 + idLength)
     let crc = 0xffffffff
     for (const byte of chunk) {

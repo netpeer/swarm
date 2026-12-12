@@ -140,6 +140,7 @@ export default class Client {
   #sessions = new WeakMap<object, RequiredSession>()
   #secureRequests = new Map<string, object>()
   #secureFrames = new WeakMap<object, SessionFrames>()
+  #announcedSecurePeers = new WeakSet<object>()
   #connections: { [index: string]: PeerConnectionLike } = {}
   #stars: { [index: string]: StarConnection } = {}
   #starListeners: {
@@ -1282,6 +1283,8 @@ export default class Client {
     if (session) {
       try { await session.start() } catch { peer.destroy(); return }
       if (this.#connections[peer.peerId] !== peer) return
+      if (this.#announcedSecurePeers.has(peer)) return
+      this.#announcedSecurePeers.add(peer)
     }
     const attempt = this.#peerTransportAttempts.get(peer.peerId)
     const transport =

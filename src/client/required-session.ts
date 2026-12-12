@@ -40,6 +40,7 @@ export class RequiredSession {
   #count = 0
   #rejectClosed!: (error: Error) => void
   #ready: Promise<void>
+  #startup?: Promise<void>
   get authenticated() { return this.#authenticated && !this.#closed }
 
   constructor(config: RequiredSecurity, localPeerId: string, remotePeerId: string, namespace: Namespace,
@@ -58,8 +59,6 @@ export class RequiredSession {
     this.#ready = Promise.race([this.#session.ready, closed]).then(binding => {
       if (this.#closed || binding.peerId !== remotePeerId || binding.suite !== PQ_SESSION_SUITE ||
           namespaceKey(binding.namespace) !== namespaceKey(snapshot)) throw new Error('PQ session binding mismatch')
-      this.#authenticated = true
-      clearTimeout(this.#timer)
     })
     void this.#ready.catch(error => this.#abort(error))
   }
@@ -72,10 +71,13 @@ export class RequiredSession {
     this.destroy()
     this.fail(error instanceof Error ? error : new Error('PQ session failed'))
   }
-  async start() {
+  start() { return this.#startup ??= this.#start() }
+  async #start() {
     try { await this.#session.start(); await this.#ready }
     catch (error) { this.#abort(error); throw error }
-    if (!this.authenticated) throw new Error('PQ session is closed')
+    if (this.#closed) throw new Error('PQ session is closed')
+    this.#authenticated = true
+    clearTimeout(this.#timer)
   }
   send(data: Uint8Array, id: string, send: (frame: Uint8Array) => void | Promise<unknown>) {
     if (typeof id !== 'string' || !id || new TextEncoder().encode(id).length > 1024)
