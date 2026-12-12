@@ -10,6 +10,8 @@ import { Options } from '../types.js'
 import { createDebugger } from '@vandeurenglenn/debug'
 import { inflate } from 'pako'
 import { normalizePeerAnnouncement } from './peer-announcement.js'
+import { SessionFrames } from './session-frames.js'
+import { RequiredSession, assertRequiredSecurity, HANDSHAKE_ID, SESSION_PROTOCOL_VERSION, type RequiredSecurity } from './required-session.js'
 
 // Simple CRC32 implementation
 const crc32 = (data: Uint8Array): number => {
@@ -81,7 +83,7 @@ type PeerConnectionLike = {
   off: (event: string, handler: (...args: unknown[]) => void) => unknown
   signal: (signalData: unknown) => void
   destroy: () => void
-  send: (data: Uint8Array, id?: string) => void
+  send: (data: Uint8Array, id?: string) => void | Promise<void>
   request: (data: Uint8Array, id?: string) => Promise<Uint8Array>
 }
 
@@ -133,6 +135,14 @@ export default class Client {
   static readonly discoveryProtocolVersion = DISCOVERY_PROTOCOL_VERSION
   ready: Promise<void>
   #peerId
+  static securityProtocolVersion = SESSION_PROTOCOL_VERSION
+  #security?: RequiredSecurity
+  #sessions = new WeakMap<object, RequiredSession>()
+  #requests = new WeakMap<object, Map<string, {
+    resolve(data: Uint8Array): void; reject(error: unknown): void
+  }>>()
+  #secureFrames = new WeakMap<object, SessionFrames>()
+  #announcedSecurePeers = new WeakSet<object>()
   #connections: { [index: string]: PeerConnectionLike } = {}
   #stars: { [index: string]: StarConnection } = {}
   #starListeners: {
@@ -174,34 +184,29 @@ export default class Client {
   messageSize = 262144
   version: string
 
-  #messagesToHandle: {
-    [id: string]:
-      | any[]
-      | {
-          chunks: Uint8Array[]
-          receivedBytes: number
-          expectedSize: number
-          expectedCount: number
-        }
-  } = {}
+  #messagesToHandle = new WeakMap<object, Map<string, {
+    chunks: Uint8Array[]; receivedBytes: number; expectedSize: number; expectedCount: number
+  }>>()
 
   get peerId() {
     return this.#peerId
   }
 
   get connections() {
-    return { ...this.#connections }
+    return Object.fromEntries(Object.entries(this.#connections).filter(([, peer]) =>
+      !this.#security || this.#sessions.get(peer)?.authenticated))
   }
 
   get peers() {
-    return Object.entries(this.#connections)
+    return Object.entries(this.connections)
   }
 
   getPeer(peerId) {
-    return this.#connections[peerId]
+    return this.connections[peerId]
   }
 
   constructor(options: Options) {
+    if (options.security !== undefined) assertRequiredSecurity(options.security)
     if (!globalThis.pubsub) globalThis.pubsub = new PubSub()
     assertNetworkOptions(options)
     const { peerId, network, protocolVersion, connectEvent, stars } = {
@@ -209,6 +214,7 @@ export default class Client {
       ...options
     }
     this.#peerId = peerId
+    this.#security = options.security
     this.namespace = normalizeNamespace({network,protocolVersion,...(options.chainId === undefined ? {} : {chainId:options.chainId})})
     this.version = this.namespace.protocolVersion
     this.#testHooks = options.testHooks
@@ -833,6 +839,7 @@ export default class Client {
   }
 
   onCircuit(method: string, handler: CircuitHandler) {
+    if (this.#security) throw new Error('Unprotected circuit handlers are forbidden with required PQ sessions')
     this.#circuitHandlers.set(method, handler)
   }
 
@@ -841,6 +848,7 @@ export default class Client {
   }
 
   onServerData(handler: (data: unknown) => void) {
+    if (this.#security) throw new Error('Unprotected Star data is forbidden with required PQ sessions')
     this.#serverDataHandlers.add(handler)
   }
 
@@ -854,6 +862,8 @@ export default class Client {
     data?: unknown,
     timeoutMs = this.#circuitRequestTimeoutMs
   ): Promise<unknown> {
+    if (this.#security && method !== this.#fallbackCircuitMethod && method !== 'swarm:fallback:hello')
+      return Promise.reject(new Error('Unprotected circuit requests are forbidden with required PQ sessions'))
     const starConnection = this.#pickStarConnection()
     if (!starConnection) {
       return Promise.reject(
@@ -909,6 +919,7 @@ export default class Client {
 
     if (phase !== 'request') return
     if (typeof method !== 'string' || !method.length) return
+    if (this.#security && method !== this.#fallbackCircuitMethod && method !== 'swarm:fallback:hello') return
 
     const handler = this.#circuitHandlers.get(method)
     if (!handler) {
@@ -972,6 +983,10 @@ export default class Client {
   }
 
   reconnect(peerId, star, initiator = false) {
+    if (this.#security) {
+      const previous = this.#connections[peerId]
+      if (previous) { this.#sessions.get(previous)?.destroy(); this.#secureFrames.get(previous)?.destroy(); previous.destroy() }
+    }
     delete this.#connections[peerId]
     debug(`reconnecting to peer ${peerId}`)
     return this.connect(peerId, star, initiator)
@@ -1009,7 +1024,7 @@ export default class Client {
       testPeer.on('close', () => this.#peerClose(testPeer))
       testPeer.on('data', (data) => this.#peerData(testPeer, data))
       testPeer.on('error', (error) => this.#peerError(testPeer, error))
-      this.#connections[peerId] = testPeer
+      this.#connections[peerId] = this.#securePeer(testPeer)
       this.#peerTransportKinds.set(peerId, 'webtransport')
       return testPeer
     }
@@ -1020,6 +1035,7 @@ export default class Client {
       version,
       url,
       scope: 'v3:' + namespaceKey(this.namespace),
+      compressionThreshold: this.#security ? 0 : undefined,
       getTicket: async () => {
         const star = starConnection || this.#pickStarConnection()
         if (!star) throw new Error('no connected star available for WebTransport ticket')
@@ -1042,7 +1058,7 @@ export default class Client {
     peer.on('data', (data) => this.#peerData(peer, data))
     peer.on('error', (error) => this.#peerError(peer, error))
 
-    this.#connections[peerId] = peer
+    this.#connections[peerId] = this.#securePeer(peer)
     this.#peerTransportKinds.set(peerId, 'webtransport')
     return peer
   }
@@ -1064,7 +1080,7 @@ export default class Client {
       testPeer.on('close', () => this.#peerClose(testPeer))
       testPeer.on('data', (data) => this.#peerData(testPeer, data))
       testPeer.on('error', (error) => this.#peerError(testPeer, error))
-      this.#connections[peerId] = testPeer
+      this.#connections[peerId] = this.#securePeer(testPeer)
       this.#peerTransportKinds.set(peerId, 'circuit')
       return testPeer
     }
@@ -1081,6 +1097,7 @@ export default class Client {
           throw new Error('invalid circuit handshake response')
         }
       },
+      compressionThreshold: this.#security ? 0 : undefined,
       sendViaCircuit: (payload) =>
         this.circuitRequest(peerId, this.#fallbackCircuitMethod, payload)
     })
@@ -1089,7 +1106,7 @@ export default class Client {
     peer.on('close', () => this.#peerClose(peer))
     peer.on('error', (error) => this.#peerError(peer, error))
 
-    this.#connections[peerId] = peer
+    this.#connections[peerId] = this.#securePeer(peer)
     this.#peerTransportKinds.set(peerId, 'circuit')
     return peer
   }
@@ -1107,7 +1124,7 @@ export default class Client {
       testPeer.on('close', () => this.#peerClose(testPeer))
       testPeer.on('data', (data) => this.#peerData(testPeer, data))
       testPeer.on('error', (error) => this.#peerError(testPeer, error))
-      this.#connections[peerId] = testPeer
+      this.#connections[peerId] = this.#securePeer(testPeer)
       this.#peerTransportKinds.set(peerId, 'webrtc')
       return testPeer
     }
@@ -1116,7 +1133,8 @@ export default class Client {
       initiator: initiator,
       from: this.peerId,
       to: peerId,
-      version
+      version,
+      compressionThreshold: this.#security ? 0 : undefined
     })
 
     peer.on('signal', (signal) =>
@@ -1128,7 +1146,7 @@ export default class Client {
     peer.on('data', (data) => this.#peerData(peer, data))
     peer.on('error', (error) => this.#peerError(peer, error))
 
-    this.#connections[peerId] = peer
+    this.#connections[peerId] = this.#securePeer(peer)
     this.#peerTransportKinds.set(peerId, 'webrtc')
     return peer
   }
@@ -1235,6 +1253,10 @@ export default class Client {
   }
 
   #peerClose = (peer: PeerConnectionLike) => {
+    for (const request of this.#requests.get(peer)?.values() ?? []) request.reject(new Error('Peer closed'))
+    this.#requests.delete(peer)
+    this.#secureFrames.get(peer)?.destroy()
+    this.#sessions.get(peer)?.destroy()
     // A failed transport can finish closing after fallback has already placed a
     // replacement in the connection map. Never let that stale close delete or
     // advance the replacement's active attempt.
@@ -1254,7 +1276,14 @@ export default class Client {
     debug(`closed ${peer.peerId}'s connection`)
   }
 
-  #peerConnect = (peer) => {
+  #peerConnect = async (peer) => {
+    const session = this.#sessions.get(peer)
+    if (session) {
+      try { await session.start() } catch { peer.destroy(); return }
+      if (this.#connections[peer.peerId] !== peer) return
+      if (this.#announcedSecurePeers.has(peer)) return
+      this.#announcedSecurePeers.add(peer)
+    }
     const attempt = this.#peerTransportAttempts.get(peer.peerId)
     const transport =
       this.#peerTransportKinds.get(peer.peerId) ||
@@ -1273,28 +1302,72 @@ export default class Client {
   }
 
   #noticeMessage = (message, id, from, peer) => {
+    const session = this.#sessions.get(peer)
+    if (session) {
+      session.receive(message, id, plain => this.#dispatchMessage(plain, id, from, peer))
+      return
+    }
+    this.#dispatchMessage(message, id, from, peer)
+  }
+
+  #securePeer(peer: PeerConnectionLike) {
+    const send = peer.send.bind(peer)
+    const pending = new Map<string, { resolve(data: Uint8Array): void; reject(error: unknown): void }>()
+    this.#requests.set(peer, pending)
+    if (this.#security) {
+      try {
+        const session = new RequiredSession(this.#security, this.peerId, peer.peerId, this.namespace,
+          (frame, id) => send(frame, id), error => { this.#peerError(peer, error); peer.destroy() })
+        this.#sessions.set(peer, session)
+        this.#secureFrames.set(peer, new SessionFrames(error => { this.#peerError(peer, error); peer.destroy() }))
+        peer.send = (data, id = crypto.randomUUID()) => {
+          const write = session.send(data, id, frame => send(frame, id))
+          void write.catch(error => this.#peerError(peer, error))
+          return write
+        }
+      } catch (error) {
+        peer.destroy()
+        throw error
+      }
+    }
+    // Never use the process event bus as a response mailbox. Only a response
+    // delivered on this same connection can settle its outstanding request.
+    peer.request = (data, id = crypto.randomUUID()) => new Promise<Uint8Array>((resolve, reject) => {
+      if (!peer.connected || this.#connections[peer.peerId] !== peer) return reject(new Error('Peer closed'))
+      if (pending.has(id) || pending.size >= 256) return reject(new Error('Duplicate or excessive peer requests'))
+      const timer = setTimeout(() => entry.reject(new Error('Peer request timed out')), 30_000)
+      const finish = () => { clearTimeout(timer); if (pending.get(id) === entry) pending.delete(id) }
+      const entry = {
+        resolve(bytes: Uint8Array) { finish(); resolve(bytes) },
+        reject(error: unknown) { finish(); reject(error) }
+      }
+      pending.set(id, entry)
+      try { void Promise.resolve(peer.send(data, id)).catch(entry.reject) }
+      catch (error) { entry.reject(error) }
+    })
+    return peer
+  }
+
+  #dispatchMessage = (message, id, from, peer) => {
     const dataOut =
       message instanceof Uint8Array
         ? message
         : new Uint8Array(Object.values(message))
-    if (globalThis.pubsub.hasSubscribers(id)) {
-      globalThis.pubsub.publish(id, {
-        data: dataOut,
-        id,
-        from,
-        peer
-      })
-    } else {
-      globalThis.pubsub.publish('peer:data', {
-        data: dataOut,
-        id,
-        from,
-        peer
-      })
-    }
+    if (this.#connections[peer.peerId] !== peer) return
+    const response = this.#requests.get(peer)?.get(id)
+    if (response) response.resolve(dataOut)
+    else globalThis.pubsub.publish('peer:data', { data: dataOut, id, from, peer })
   }
 
   #peerData = (peer, data) => {
+    if (this.#security) {
+      if (this.#connections[peer.peerId] !== peer) return
+      try {
+        const complete = this.#secureFrames.get(peer)?.receive(data)
+        if (complete) this.#noticeMessage(complete.data, complete.id, peer.peerId, peer)
+      } catch (error) { this.#peerError(peer, error); peer.destroy() }
+      return
+    }
     const tryJson = () => {
       const parsed = JSON.parse(new TextDecoder().decode(data))
       const { id, size, chunk, index, count } = parsed
@@ -1379,24 +1452,13 @@ export default class Client {
     }
 
     // Chunked message handling with indexed reassembly
-    if (
-      !this.#messagesToHandle[frame.id] ||
-      Array.isArray(this.#messagesToHandle[frame.id])
-    ) {
-      this.#messagesToHandle[frame.id] = {
-        chunks: new Array(frame.count),
-        receivedBytes: 0,
-        expectedSize: Number(frame.size),
-        expectedCount: Number(frame.count)
-      }
-    }
-
-    const state = this.#messagesToHandle[frame.id] as {
-      chunks: Uint8Array[]
-      receivedBytes: number
-      expectedSize: number
-      expectedCount: number
-    }
+    let messages = this.#messagesToHandle.get(peer)
+    if (!messages) this.#messagesToHandle.set(peer, messages = new Map())
+    if (!messages.has(frame.id)) messages.set(frame.id, {
+      chunks: new Array(frame.count), receivedBytes: 0,
+      expectedSize: Number(frame.size), expectedCount: Number(frame.count)
+    })
+    const state = messages.get(frame.id)!
     // Verify CRC for this chunk
     const actualCrc = crc32(frame.chunk)
     if (actualCrc !== frame.crc) {
@@ -1426,7 +1488,7 @@ export default class Client {
         }
       }
       this.#noticeMessage(payload, frame.id, peer.peerId, peer)
-      delete this.#messagesToHandle[frame.id]
+      messages.delete(frame.id)
     }
   }
 

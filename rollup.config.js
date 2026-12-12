@@ -7,6 +7,9 @@ export default [
     input: [
       'src/server/server.ts',
       'src/namespace.ts',
+      'src/client/required-session.ts',
+      'src/client/pq-session-provider.ts',
+      'src/client/session-frames.ts',
       'src/client/star-connection.ts',
       'src/server/webtransport-relay.js',
       'src/server/relay-tickets.js',
@@ -24,6 +27,7 @@ export default [
     ],
     plugins: [typescript()],
     external: [
+      /^@noble\//,
       '@leofcoin/binary',
       '@koush/wrtc',
       '@vandeurenglenn/wrtc',
@@ -36,7 +40,7 @@ export default [
     ]
   },
   {
-    input: ['src/client/client.ts'],
+    input: ['src/client/client.ts', 'src/client/pq-session-provider.ts'],
     output: [
       {
         dir: './exports/browser',

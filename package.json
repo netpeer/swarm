@@ -1,7 +1,15 @@
 {
   "name": "@netpeer/swarm",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "exports": {
+    "./pq-session": {
+      "import": "./exports/pq-session-provider.js",
+      "types": "./exports/client/pq-session-provider.d.ts"
+    },
+    "./browser/pq-session": {
+      "import": "./exports/browser/pq-session-provider.js",
+      "types": "./exports/client/pq-session-provider.d.ts"
+    },
     "./namespace": {
       "import": "./exports/namespace.js",
       "types": "./exports/namespace.d.ts"
@@ -29,6 +37,8 @@
     "docs/webtransport-relay.md",
     "docs/release-0.10.md",
     "docs/multiplexed-star.md",
+    "docs/required-pq-sessions.md",
+    "docs/spq-handshake.md",
     "spawn-star.js",
     "spawn-stars.js",
     "run-server.js",
@@ -80,6 +90,8 @@
   "dependencies": {
     "@fails-components/webtransport": "^1.6.11",
     "@leofcoin/binary": "^1.1.0",
+    "@noble/hashes": "2.4.0",
+    "@noble/post-quantum": "0.7.1",
     "@vandeurenglenn/debug": "^1.4.0",
     "@vandeurenglenn/little-pubsub": "^1.5.2",
     "pako": "^3.0.3",

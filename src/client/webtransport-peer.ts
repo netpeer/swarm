@@ -83,8 +83,9 @@ export default class WebTransportPeer {
         kind: 'webtransport-bidi',
         isConnected: () => this.connected,
         sendRaw: (payload) => {
-          void this.#sendRaw(payload).catch(error => {
+          return this.#sendRaw(payload).catch(error => {
             if (!this.#destroyed) { this.#emit('error', error); this.destroy() }
+            throw error
           })
         }
       },
@@ -214,7 +215,7 @@ export default class WebTransportPeer {
   }
 
   send(data: Uint8Array, id = this.#createMessageId()) {
-    this.#core.send(data, id)
+    return this.#core.send(data, id)
   }
 
   request(data: Uint8Array, id = this.#createMessageId()): Promise<Uint8Array> {

@@ -1,4 +1,5 @@
 export type Options = {
+  security?: import('./client/required-session.js').RequiredSecurity
   peerId: string
   network?: string
   protocolVersion?: string
