@@ -27,6 +27,7 @@ export default [
     ],
     plugins: [typescript()],
     external: [
+      /^@noble\//,
       '@leofcoin/binary',
       '@koush/wrtc',
       '@vandeurenglenn/wrtc',
