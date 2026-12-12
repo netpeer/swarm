@@ -7,6 +7,8 @@ export default [
     input: [
       'src/server/server.ts',
       'src/namespace.ts',
+      'src/client/required-session.ts',
+      'src/client/session-frames.ts',
       'src/client/star-connection.ts',
       'src/server/webtransport-relay.js',
       'src/server/relay-tickets.js',

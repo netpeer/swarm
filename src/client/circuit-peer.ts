@@ -45,6 +45,7 @@ export default class CircuitPeer {
     from: string
     to: string
     version: string | number
+    compressionThreshold?: number
     handshake: () => Promise<void>
     sendViaCircuit: (payload: {
       id: string
@@ -68,7 +69,7 @@ export default class CircuitPeer {
     }, {
       // Bounded frames leave room for the Star envelope. Bytes stay binary.
       maxMessageSize: 14_000,
-      compressionThreshold: 0.98,
+      compressionThreshold: options.compressionThreshold ?? 0.98,
       getPubSub,
       onPayloadSend: bytes => { this.bw.up += bytes }
     })
