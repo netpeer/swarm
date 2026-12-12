@@ -1,6 +1,6 @@
 {
   "name": "@netpeer/swarm",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "exports": {
     "./pq-session": {
       "import": "./exports/pq-session-provider.js",
