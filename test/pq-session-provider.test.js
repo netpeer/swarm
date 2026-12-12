@@ -87,6 +87,19 @@ test('changed message IDs, ciphertext tampering, replay and record reordering fa
   }
 })
 
+test('key substitution and either forged Finished confirmation reject the handshake', async () => {
+  for (const attack of ['key', 3, 4]) {
+    const peers = await pair()
+    try {
+      await assert.rejects(peers.pump(data => {
+        if (attack === 'key' && data[4] === 1) data[37] ^= 1
+        if (data[4] === attack) data[data.length - 1] ^= 1
+        return data
+      }), /authentication failed|key confirmation/)
+    } finally { peers.destroy() }
+  }
+})
+
 test('session replacement changes traffic keys and refuses old handshake/record replay', async () => {
   const first = await pair(), second = await pair()
   try {
@@ -126,10 +139,17 @@ test('real providers complete through the required gate, including coalesced fin
       }
     }
     await Promise.all(starting)
+    let received
+    const receipt = new Promise(resolve => { received = resolve })
     await gates[0].send(Uint8Array.of(3), 'request', data => {
-      gates[1].receive(data, 'request', plain => delivered.push(plain))
+      gates[1].receive(data, 'request', plain => { delivered.push(plain); received() })
     })
-    await tick(); await tick()
+    let timer
+    try {
+      await Promise.race([receipt, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Decrypted application receipt timed out')), 1500)
+      })])
+    } finally { clearTimeout(timer) }
     assert.equal(coalesced, true)
     assert.deepEqual(delivered, [Uint8Array.of(9), Uint8Array.of(3)])
     assert.deepEqual(errors, [])

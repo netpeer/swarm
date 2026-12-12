@@ -32,6 +32,12 @@ function packed(...values: Uint8Array[]) {
   }))
 }
 function random(size: number) { return globalThis.crypto.getRandomValues(new Uint8Array(size)) }
+function recordId(value: string) {
+  if (typeof value !== 'string' || value.length === 0) throw new Error('Invalid PQ message ID')
+  const bytes = utf8.encode(value)
+  if (bytes.length > 1024) throw new Error('Invalid PQ message ID')
+  return bytes
+}
 function header(type: number) { return concat(MAGIC, Uint8Array.of(type)) }
 function checkPeerId(id: string) {
   if (typeof id !== 'string' || !/^pq-peer1:[0-9a-f]{128}$/.test(id)) throw new Error('SPQ requires a self-certifying PQ routing ID')
@@ -81,6 +87,7 @@ export function createPqSessionProvider(options: { identity: PqSessionIdentity; 
     let clientHello: Uint8Array | undefined, transcript: Uint8Array | undefined
     let kemSecret: Uint8Array | undefined, tx: CryptoKey | undefined, rx: CryptoKey | undefined
     let finishI: Uint8Array | undefined, finishR: Uint8Array | undefined
+    let pendingShared: Uint8Array | undefined
     let txSequence = 0n, rxSequence = 0n, txBytes = 0, rxBytes = 0
     let resolveReady!: (value: { peerId: string; namespace: typeof namespace; suite: typeof PQ_SESSION_SUITE }) => void
     let rejectReady!: (error: Error) => void
@@ -92,6 +99,7 @@ export function createPqSessionProvider(options: { identity: PqSessionIdentity; 
     const destroy = () => {
       phase = 'closed'
       kemSecret?.fill(0); finishI?.fill(0); finishR?.fill(0)
+      pendingShared?.fill(0); pendingShared = undefined
       kemSecret = finishI = finishR = undefined; tx = rx = undefined
       clientHello = transcript = undefined
       rejectReady(new Error('PQ session is closed'))
@@ -159,13 +167,14 @@ export function createPqSessionProvider(options: { identity: PqSessionIdentity; 
             verify(frame, packed(binding, utf8.encode('client'), frame.subarray(0, HELLO_BODY)))
             clientHello = frame
             const encapsulated = ml_kem1024.encapsulate(frame.subarray(37 + PUBLIC, HELLO_BODY))
+            pendingShared = encapsulated.sharedSecret
             try {
               const body = concat(header(2), random(32), publicKey, encapsulated.cipherText)
               const signature = await sign(packed(binding, utf8.encode('server'), clientHello, body))
               const serverHello = concat(body, signature)
               await derive(encapsulated.sharedSecret, serverHello)
               alive(); phase = 'server-sent'; context.sendHandshake(serverHello)
-            } finally { encapsulated.sharedSecret.fill(0) }
+            } finally { encapsulated.sharedSecret.fill(0); pendingShared = undefined }
           } else if (initiator && phase === 'client-sent' && type === 2 && frame.length === HELLO_SIZE) {
             verify(frame, packed(binding, utf8.encode('server'), clientHello!, frame.subarray(0, HELLO_BODY)))
             const shared = ml_kem1024.decapsulate(frame.subarray(37 + PUBLIC, HELLO_BODY), kemSecret!)
@@ -190,7 +199,7 @@ export function createPqSessionProvider(options: { identity: PqSessionIdentity; 
           const seq = new Uint8Array(8); new DataView(seq.buffer).setBigUint64(0, sequence)
           const direction = Uint8Array.of(initiator ? 0 : 1)
           const nonce = concat(Uint8Array.of(0, 0, 0), direction, seq)
-          const aad = packed(binding, transcript!, direction, utf8.encode(messageId), seq)
+          const aad = packed(binding, transcript!, direction, recordId(messageId), seq)
           const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 }, tx!, data.slice()))
           alive(); txBytes += data.length
           return concat(seq, encrypted)
@@ -206,7 +215,7 @@ export function createPqSessionProvider(options: { identity: PqSessionIdentity; 
           if (new DataView(seq.buffer).getBigUint64(0) !== rxSequence) throw new Error('Replayed or out-of-order PQ record')
           const direction = Uint8Array.of(initiator ? 1 : 0)
           const nonce = concat(Uint8Array.of(0, 0, 0), direction, seq)
-          const aad = packed(binding, transcript!, direction, utf8.encode(messageId), seq)
+          const aad = packed(binding, transcript!, direction, recordId(messageId), seq)
           const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 }, rx!, frame.slice(8)))
           alive(); rxSequence++; rxBytes += plain.length
           return plain
