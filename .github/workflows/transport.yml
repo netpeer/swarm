@@ -19,5 +19,12 @@ jobs:
       - run: npm test
       - run: node --test test/required-session.test.js
       - run: node --test test/pq-session-provider.test.js
+      - name: Real browser/native PQ handshake
+        env:
+          PQ_CHROME_NO_SANDBOX: '1'
+        run: |
+          export CHROME_BIN="$(command -v google-chrome)"
+          test -n "$CHROME_BIN"
+          node --test test/pq-browser.test.js
       - run: npm run test:http3
       - run: npm run test:auto

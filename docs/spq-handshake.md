@@ -103,8 +103,10 @@ Underlying discovery/TLS/DTLS metadata and traffic sizes/timing remain visible.
 GitHub Actions runs real native/native and native/browser-**bundle** provider
 handshakes, bidirectional encryption, tampering, namespace/key substitution,
 message-ID binding, replay, reordering, fresh reconnect keys and gate dispatch.
-These are not an independent implementation, a real browser transport test,
-a cryptographic proof, or a protocol audit. Native/browser transport matrix,
+CI also runs a real Chrome/native provider exchange through a bounded binary
+HTTP fixture, including browser WebCrypto encryption/decryption. This is not
+an independent implementation, a Swarm WebRTC/relay transport test,
+a cryptographic proof, or a protocol audit. The native/browser transport matrix,
 malicious relay, load/partition/recovery testing and independent review remain
 necessary before deployment. Tests are not executed locally for this work.
 

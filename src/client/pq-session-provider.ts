@@ -111,9 +111,10 @@ export function createPqSessionProvider(options: { identity: PqSessionIdentity; 
         throw new Error('PQ peer authentication failed')
     }
     const derive = async (secret: Uint8Array, serverHello: Uint8Array) => {
-      transcript = sha512(packed(binding, clientHello!, serverHello))
-      const keys = hkdf(sha512, secret, transcript, packed(DOMAIN, utf8.encode('traffic-and-finished')), 128)
+      let keys: Uint8Array | undefined
       try {
+        transcript = sha512(packed(binding, clientHello!, serverHello))
+        keys = hkdf(sha512, secret, transcript, packed(DOMAIN, utf8.encode('traffic-and-finished')), 128)
         const [iKey, rKey] = await Promise.all([
           crypto.subtle.importKey('raw', keys.slice(0, 32), 'AES-GCM', false, ['encrypt', 'decrypt']),
           crypto.subtle.importKey('raw', keys.slice(32, 64), 'AES-GCM', false, ['encrypt', 'decrypt'])
@@ -121,7 +122,7 @@ export function createPqSessionProvider(options: { identity: PqSessionIdentity; 
         alive()
         tx = initiator ? iKey : rKey; rx = initiator ? rKey : iKey
         finishI = keys.slice(64, 96); finishR = keys.slice(96, 128)
-      } finally { keys.fill(0); secret.fill(0); kemSecret?.fill(0); kemSecret = undefined }
+      } finally { keys?.fill(0); secret.fill(0); kemSecret?.fill(0); kemSecret = undefined }
     }
     const finished = (key: Uint8Array, role: number) => hmac(sha512, key, packed(binding, transcript!, Uint8Array.of(role)))
     const complete = () => {
