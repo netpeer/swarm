@@ -83,7 +83,7 @@ type PeerConnectionLike = {
   off: (event: string, handler: (...args: unknown[]) => void) => unknown
   signal: (signalData: unknown) => void
   destroy: () => void
-  send: (data: Uint8Array, id?: string) => void
+  send: (data: Uint8Array, id?: string) => void | Promise<void>
   request: (data: Uint8Array, id?: string) => Promise<Uint8Array>
 }
 
@@ -138,7 +138,9 @@ export default class Client {
   static securityProtocolVersion = SESSION_PROTOCOL_VERSION
   #security?: RequiredSecurity
   #sessions = new WeakMap<object, RequiredSession>()
-  #secureRequests = new Map<string, object>()
+  #requests = new WeakMap<object, Map<string, {
+    resolve(data: Uint8Array): void; reject(error: unknown): void
+  }>>()
   #secureFrames = new WeakMap<object, SessionFrames>()
   #announcedSecurePeers = new WeakSet<object>()
   #connections: { [index: string]: PeerConnectionLike } = {}
@@ -182,16 +184,9 @@ export default class Client {
   messageSize = 262144
   version: string
 
-  #messagesToHandle: {
-    [id: string]:
-      | any[]
-      | {
-          chunks: Uint8Array[]
-          receivedBytes: number
-          expectedSize: number
-          expectedCount: number
-        }
-  } = {}
+  #messagesToHandle = new WeakMap<object, Map<string, {
+    chunks: Uint8Array[]; receivedBytes: number; expectedSize: number; expectedCount: number
+  }>>()
 
   get peerId() {
     return this.#peerId
@@ -853,6 +848,7 @@ export default class Client {
   }
 
   onServerData(handler: (data: unknown) => void) {
+    if (this.#security) throw new Error('Unprotected Star data is forbidden with required PQ sessions')
     this.#serverDataHandlers.add(handler)
   }
 
@@ -1257,6 +1253,8 @@ export default class Client {
   }
 
   #peerClose = (peer: PeerConnectionLike) => {
+    for (const request of this.#requests.get(peer)?.values() ?? []) request.reject(new Error('Peer closed'))
+    this.#requests.delete(peer)
     this.#secureFrames.get(peer)?.destroy()
     this.#sessions.get(peer)?.destroy()
     // A failed transport can finish closing after fallback has already placed a
@@ -1304,8 +1302,6 @@ export default class Client {
   }
 
   #noticeMessage = (message, id, from, peer) => {
-    const expected = this.#secureRequests.get(id)
-    if (expected && expected !== peer) return
     const session = this.#sessions.get(peer)
     if (session) {
       session.receive(message, id, plain => this.#dispatchMessage(plain, id, from, peer))
@@ -1315,24 +1311,40 @@ export default class Client {
   }
 
   #securePeer(peer: PeerConnectionLike) {
-    if (!this.#security) return peer
-    const send = peer.send.bind(peer), request = peer.request.bind(peer)
-    const session = new RequiredSession(this.#security, this.peerId, peer.peerId, this.namespace,
-      (frame, id) => send(frame, id), error => { this.#peerError(peer, error); peer.destroy() })
-    this.#sessions.set(peer, session)
-    this.#secureFrames.set(peer, new SessionFrames(error => { this.#peerError(peer, error); peer.destroy() }))
-    peer.send = (data, id = crypto.randomUUID()) => {
-      void session.send(data, id, frame => send(frame, id)).catch(error => this.#peerError(peer, error))
-    }
-    peer.request = async (data, id = crypto.randomUUID()) => {
-      if (this.#secureRequests.has(id)) throw new Error('Duplicate PQ request ID')
-      this.#secureRequests.set(id, peer)
-      let response: Promise<Uint8Array>
+    const send = peer.send.bind(peer)
+    const pending = new Map<string, { resolve(data: Uint8Array): void; reject(error: unknown): void }>()
+    this.#requests.set(peer, pending)
+    if (this.#security) {
       try {
-        await session.send(data, id, frame => { response = request(frame, id); void response.catch(() => {}) })
-        return await response!
-      } finally { this.#secureRequests.delete(id) }
+        const session = new RequiredSession(this.#security, this.peerId, peer.peerId, this.namespace,
+          (frame, id) => send(frame, id), error => { this.#peerError(peer, error); peer.destroy() })
+        this.#sessions.set(peer, session)
+        this.#secureFrames.set(peer, new SessionFrames(error => { this.#peerError(peer, error); peer.destroy() }))
+        peer.send = (data, id = crypto.randomUUID()) => {
+          const write = session.send(data, id, frame => send(frame, id))
+          void write.catch(error => this.#peerError(peer, error))
+          return write
+        }
+      } catch (error) {
+        peer.destroy()
+        throw error
+      }
     }
+    // Never use the process event bus as a response mailbox. Only a response
+    // delivered on this same connection can settle its outstanding request.
+    peer.request = (data, id = crypto.randomUUID()) => new Promise<Uint8Array>((resolve, reject) => {
+      if (!peer.connected || this.#connections[peer.peerId] !== peer) return reject(new Error('Peer closed'))
+      if (pending.has(id) || pending.size >= 256) return reject(new Error('Duplicate or excessive peer requests'))
+      const timer = setTimeout(() => entry.reject(new Error('Peer request timed out')), 30_000)
+      const finish = () => { clearTimeout(timer); if (pending.get(id) === entry) pending.delete(id) }
+      const entry = {
+        resolve(bytes: Uint8Array) { finish(); resolve(bytes) },
+        reject(error: unknown) { finish(); reject(error) }
+      }
+      pending.set(id, entry)
+      try { void Promise.resolve(peer.send(data, id)).catch(entry.reject) }
+      catch (error) { entry.reject(error) }
+    })
     return peer
   }
 
@@ -1341,21 +1353,10 @@ export default class Client {
       message instanceof Uint8Array
         ? message
         : new Uint8Array(Object.values(message))
-    if (globalThis.pubsub.hasSubscribers(id)) {
-      globalThis.pubsub.publish(id, {
-        data: dataOut,
-        id,
-        from,
-        peer
-      })
-    } else {
-      globalThis.pubsub.publish('peer:data', {
-        data: dataOut,
-        id,
-        from,
-        peer
-      })
-    }
+    if (this.#connections[peer.peerId] !== peer) return
+    const response = this.#requests.get(peer)?.get(id)
+    if (response) response.resolve(dataOut)
+    else globalThis.pubsub.publish('peer:data', { data: dataOut, id, from, peer })
   }
 
   #peerData = (peer, data) => {
@@ -1451,24 +1452,13 @@ export default class Client {
     }
 
     // Chunked message handling with indexed reassembly
-    if (
-      !this.#messagesToHandle[frame.id] ||
-      Array.isArray(this.#messagesToHandle[frame.id])
-    ) {
-      this.#messagesToHandle[frame.id] = {
-        chunks: new Array(frame.count),
-        receivedBytes: 0,
-        expectedSize: Number(frame.size),
-        expectedCount: Number(frame.count)
-      }
-    }
-
-    const state = this.#messagesToHandle[frame.id] as {
-      chunks: Uint8Array[]
-      receivedBytes: number
-      expectedSize: number
-      expectedCount: number
-    }
+    let messages = this.#messagesToHandle.get(peer)
+    if (!messages) this.#messagesToHandle.set(peer, messages = new Map())
+    if (!messages.has(frame.id)) messages.set(frame.id, {
+      chunks: new Array(frame.count), receivedBytes: 0,
+      expectedSize: Number(frame.size), expectedCount: Number(frame.count)
+    })
+    const state = messages.get(frame.id)!
     // Verify CRC for this chunk
     const actualCrc = crc32(frame.chunk)
     if (actualCrc !== frame.crc) {
@@ -1498,7 +1488,7 @@ export default class Client {
         }
       }
       this.#noticeMessage(payload, frame.id, peer.peerId, peer)
-      delete this.#messagesToHandle[frame.id]
+      messages.delete(frame.id)
     }
   }
 

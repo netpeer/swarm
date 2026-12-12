@@ -38,13 +38,14 @@ export class RequiredSession {
   #outgoing = Promise.resolve()
   #queued = 0
   #count = 0
+  #handshakesQueued = 0
   #rejectClosed!: (error: Error) => void
   #ready: Promise<void>
   #startup?: Promise<void>
   get authenticated() { return this.#authenticated && !this.#closed }
 
   constructor(config: RequiredSecurity, localPeerId: string, remotePeerId: string, namespace: Namespace,
-    private sendRaw: (data: Uint8Array, id: string) => void,
+    private sendRaw: (data: Uint8Array, id: string) => void | Promise<void>,
     private fail: (error: Error) => void, timeout = 10000) {
     assertRequiredSecurity(config)
     const snapshot = Object.freeze({ ...namespace })
@@ -52,7 +53,8 @@ export class RequiredSession {
       sendHandshake: frame => {
         if (this.#closed) throw new Error('Session is closed')
         this.#bytes(frame, 32768)
-        this.sendRaw(frame, HANDSHAKE_ID)
+        const write = this.#outgoing.then(() => this.sendRaw(frame, HANDSHAKE_ID))
+        this.#outgoing = write.catch(error => this.#abort(error))
       } })
     this.#timer = setTimeout(() => this.#abort(new Error('PQ session authentication timed out')), timeout)
     const closed = new Promise<never>((_, reject) => { this.#rejectClosed = reject })
@@ -103,22 +105,33 @@ export class RequiredSession {
     catch (error) { this.#abort(error); return }
     if (this.#closed) return
     // No queue of unauthenticated application data or unbounded handshake work.
-    if (id !== HANDSHAKE_ID && !this.authenticated) { this.#abort(new Error('Application data before PQ authentication')); return }
+    if (id !== HANDSHAKE_ID && !this.authenticated && this.#handshakesQueued === 0) {
+      this.#abort(new Error('Application data before PQ authentication')); return
+    }
     if (this.#count >= 64 || this.#queued + data.length > 16 * 1024 * 1024) { this.#abort(new Error('PQ session queue is full')); return }
     const copy = data.slice()
     this.#queued += copy.length
     this.#count++
+    if (id === HANDSHAKE_ID) this.#handshakesQueued++
     this.#incoming = this.#incoming.then(async () => {
       if (this.#closed) return
       if (id === HANDSHAKE_ID) {
         if (this.authenticated) throw new Error('Unexpected handshake after authentication')
         await this.#session.receiveHandshake(copy)
       } else {
+        // A final handshake and the first encrypted record may arrive in the
+        // same transport read. Process confirmation first, within existing bounds.
+        await this.#ready
+        if (!this.#startup) throw new Error('PQ transport has not started')
+        await this.#startup
         const plain = await this.#session.open(copy, id)
         this.#bytes(plain)
         if (this.authenticated) deliver(plain)
       }
-    }).catch(error => this.#abort(error)).finally(() => { this.#count--; this.#queued -= copy.length; copy.fill(0) })
+    }).catch(error => this.#abort(error)).finally(() => {
+      if (id === HANDSHAKE_ID) this.#handshakesQueued--
+      this.#count--; this.#queued -= copy.length; copy.fill(0)
+    })
   }
   destroy() {
     if (this.#closed) return

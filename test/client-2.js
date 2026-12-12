@@ -58,7 +58,8 @@ if (mode === 'server-request') {
   })
 }
 
-pubsub.subscribe('hello', (data) => {
+pubsub.subscribe('peer:data', (data) => {
+  if (data.id !== 'hello') return
   const peer = client.getPeer('peer-1')
   peer.send(new TextEncoder().encode('hi'), 'hello')
 })

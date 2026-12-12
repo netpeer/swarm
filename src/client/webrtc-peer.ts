@@ -388,7 +388,7 @@ export default class WebRTCPeer {
    * @param id custom id to listen to
    */
   send(data: Uint8Array, id = this.#createMessageId()) {
-    this.#core.send(data, id)
+    return this.#core.send(data, id)
   }
 
   /**

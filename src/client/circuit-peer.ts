@@ -60,10 +60,9 @@ export default class CircuitPeer {
       kind: 'circuit',
       isConnected: () => this.connected,
       sendRaw: data => {
-        void this.#sendViaCircuit({ id: this.#createMessageId(), data }).catch(error => {
-          if (this.#destroyed) return
-          this.#emit('error', error)
-          this.destroy()
+        return this.#sendViaCircuit({ id: this.#createMessageId(), data }).then(() => {}).catch(error => {
+          if (!this.#destroyed) { this.#emit('error', error); this.destroy() }
+          throw error
         })
       }
     }, {
@@ -128,7 +127,7 @@ export default class CircuitPeer {
       return
     }
 
-    this.#core.send(data, id)
+    return this.#core.send(data, id)
   }
 
   request(data: Uint8Array, id = this.#createMessageId()): Promise<Uint8Array> {

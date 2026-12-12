@@ -15,7 +15,7 @@ export type PubSubLike = {
 export type PeerCoreTransport = {
   kind: string
   isConnected: () => boolean
-  sendRaw: (payload: Uint8Array) => void
+  sendRaw: (payload: Uint8Array) => void | Promise<void>
 }
 
 type PeerCoreOptions = {
@@ -91,7 +91,7 @@ export class PeerCore {
   }
 
   async #chunkAndSend(data: Uint8Array, id: string) {
-    if (!this.transport.isConnected()) return
+    if (!this.transport.isConnected()) throw new Error('peer disconnected during write')
 
     this.options.onPayloadSend?.(data.length)
 
@@ -108,9 +108,9 @@ export class PeerCore {
 
     const size = sendData.length
     if (size <= this.options.maxMessageSize) {
-      if (!this.transport.isConnected()) return
+      if (!this.transport.isConnected()) throw new Error('peer disconnected during write')
       const flags = (sendData !== data ? 1 : 0) << 1
-      this.transport.sendRaw(this.#encodeFrame(id, size, 0, 1, sendData, flags))
+      await this.transport.sendRaw(this.#encodeFrame(id, size, 0, 1, sendData, flags))
       return
     }
 
@@ -131,13 +131,13 @@ export class PeerCore {
       remaining = remaining.subarray(amountToSlice)
 
       while ((this.options.getBufferedAmount?.() || 0) > threshold) {
-        if (!this.transport.isConnected()) return
+        if (!this.transport.isConnected()) throw new Error('peer disconnected during write')
         // eslint-disable-next-line no-await-in-loop
         await sleep(10)
       }
 
-      if (!this.transport.isConnected()) return
-      this.transport.sendRaw(
+      if (!this.transport.isConnected()) throw new Error('peer disconnected during write')
+      await this.transport.sendRaw(
         this.#encodeFrame(id, size, index, count, chunk, flags)
       )
       index += 1
@@ -145,7 +145,10 @@ export class PeerCore {
   }
 
   send(data: Uint8Array, id = this.#createMessageId()) {
-    void this.#chunkAndSend(data, id).catch(() => {})
+    const write = this.#chunkAndSend(data, id)
+    // Legacy callers may ignore the return value. Session callers await it.
+    void write.catch(() => {})
+    return write
   }
 
   request(data: Uint8Array, id = this.#createMessageId()): Promise<Uint8Array> {
