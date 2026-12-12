@@ -8,6 +8,7 @@ export default [
       'src/server/server.ts',
       'src/namespace.ts',
       'src/client/required-session.ts',
+      'src/client/pq-session-provider.ts',
       'src/client/session-frames.ts',
       'src/client/star-connection.ts',
       'src/server/webtransport-relay.js',
@@ -38,7 +39,7 @@ export default [
     ]
   },
   {
-    input: ['src/client/client.ts'],
+    input: ['src/client/client.ts', 'src/client/pq-session-provider.ts'],
     output: [
       {
         dir: './exports/browser',

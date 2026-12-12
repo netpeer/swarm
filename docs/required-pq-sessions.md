@@ -1,9 +1,9 @@
 # Required session boundary (experimental, incomplete)
 
-This change provides transport plumbing, **not an implementation or audit of a
-PQ handshake**. Do not enable a public PQ network with this change alone.
-No concrete cryptographic provider ships here. The suite name is a required
-provider contract, not evidence that an installed provider is secure.
+The session boundary is transport plumbing, not a cryptographic audit. The
+optional [SPQ/1 provider](spq-handshake.md) implements an experimental handshake
+behind explicit opt-in. Do not enable a public PQ network on that basis alone.
+The suite name is a provider contract, not evidence of reviewed security.
 
 A trusted local `security: { mode: 'required-pq', provider }` config applies to
 WebRTC, WebTransport and Star circuit fallback. Star never supplies providers,
@@ -28,9 +28,9 @@ frames pass through bounded, binary-only per-peer reassembly with strict CRC,
 length/count, timeout and queue limits; compression is disabled in this mode.
 These resource checks do not replace authenticated encryption.
 
-The current tests use intentionally fake providers to test the dispatch gate.
-They are not cryptographic or interoperability evidence. Before activation,
-the actual provider needs protocol review, known-answer/interoperability tests,
+Boundary tests use intentionally fake providers; separate SPQ tests exercise
+real cryptography. Neither establishes independent interoperability. Before
+activation, the provider needs protocol review, known-answer/interoperability tests,
 tamper/replay/downgrade/fault tests and native/browser coverage over every
 transport. Leofcoin's PQ network guard remains in place. Beacon and Chat/Spaces
 are separate migrations.

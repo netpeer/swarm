@@ -18,5 +18,6 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: node --test test/required-session.test.js
+      - run: node --test test/pq-session-provider.test.js
       - run: npm run test:http3
       - run: npm run test:auto
