@@ -7,6 +7,12 @@ import { createNetwork, PEERNET_APP_ID } from '../exports/namespace.js'
 
 const namespace = { network: createNetwork(PEERNET_APP_ID, 'pq-test'), protocolVersion: '1' }
 const tick = () => new Promise(resolve => setImmediate(resolve))
+async function bounded(promise, label) {
+  let timer
+  try { return await Promise.race([promise, new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out`)), 1500)
+  })]) } finally { clearTimeout(timer) }
+}
 const identities = [createPqSessionIdentity(new Uint8Array(32).fill(1)), createPqSessionIdentity(new Uint8Array(32).fill(2))]
 test.after(() => identities.forEach(identity => identity.destroy()))
 
@@ -116,6 +122,8 @@ test('session replacement changes traffic keys and refuses old handshake/record 
 test('real providers complete through the required gate, including coalesced finished/data delivery', async () => {
   const providers = identities.map(identity => createPqSessionProvider({ identity, allowExperimental: true }))
   const wire = [], errors = [], delivered = []
+  let coalescedReceived
+  const coalescedReceipt = new Promise(resolve => { coalescedReceived = resolve })
   const gates = providers.map((provider, index) => new RequiredSession({ mode: 'required-pq', provider },
     provider.peerId, providers[1 - index].peerId, namespace,
     (data, id) => wire.push({ from: index, data: data.slice(), id }), error => errors.push(error), 5000))
@@ -127,7 +135,7 @@ test('real providers complete through the required gate, including coalesced fin
     while (Date.now() < deadline && !gates.every(gate => gate.authenticated)) {
       while (wire.length) {
         const frame = wire.shift()
-        gates[1 - frame.from].receive(frame.data, frame.id, data => delivered.push(data))
+        gates[1 - frame.from].receive(frame.data, frame.id, data => { delivered.push(data); coalescedReceived() })
       }
       await tick()
       if (!coalesced && gates.some(gate => gate.authenticated) && !gates.every(gate => gate.authenticated)) {
@@ -139,17 +147,13 @@ test('real providers complete through the required gate, including coalesced fin
       }
     }
     await Promise.all(starting)
+    await bounded(coalescedReceipt, 'Coalesced record receipt')
     let received
     const receipt = new Promise(resolve => { received = resolve })
     await gates[0].send(Uint8Array.of(3), 'request', data => {
       gates[1].receive(data, 'request', plain => { delivered.push(plain); received() })
     })
-    let timer
-    try {
-      await Promise.race([receipt, new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Decrypted application receipt timed out')), 1500)
-      })])
-    } finally { clearTimeout(timer) }
+    await bounded(receipt, 'Decrypted application receipt')
     assert.equal(coalesced, true)
     assert.deepEqual(delivered, [Uint8Array.of(9), Uint8Array.of(3)])
     assert.deepEqual(errors, [])
