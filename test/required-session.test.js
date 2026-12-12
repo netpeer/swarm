@@ -3,6 +3,7 @@ import test from 'node:test'
 import { RequiredSession, assertRequiredSecurity, HANDSHAKE_ID, PQ_SESSION_SUITE } from '../exports/required-session.js'
 import { SessionFrames } from '../exports/session-frames.js'
 import Client from '../exports/client.js'
+import { EventEmitter } from 'node:events'
 import { normalizeNamespace, createNetwork, PEERNET_APP_ID } from '../exports/namespace.js'
 
 const namespace = normalizeNamespace({ network: createNetwork(PEERNET_APP_ID, 'test'), protocolVersion: '1' })
@@ -68,4 +69,35 @@ test('secure framing rejects JSON, truncated or oversized frames before allocati
   for (const input of ['{}', {}, new Uint8Array(4), new Uint8Array(70000), new Uint8Array(32)])
     assert.throws(() => frames.receive(input), /Invalid/)
   frames.destroy()
+})
+
+test('WebRTC and relay connection access stays hidden until session authentication', async () => {
+  for (const kind of ['webrtc', 'webtransport']) {
+    let raw
+    const config = { mode: 'required-pq', provider: { suite: PQ_SESSION_SUITE } }
+    let resolveBinding
+    config.provider.create = () => ({ ready: new Promise(resolve => { resolveBinding = resolve }),
+      start() {}, receiveHandshake() {}, seal: async data => Uint8Array.of(42, ...data),
+      open: async data => data.slice(1), destroy() {} })
+    const client = new Client({ peerId: 'local', ...namespace, stars: [], security: config,
+      transport: { kind }, testHooks: { skipInit: true, allowConnectWithoutStar: true, createPeer() {
+        raw = new EventEmitter()
+        Object.assign(raw, { peerId: 'remote', initiator: true, connected: true, channelName: kind,
+          signal() {}, send(data) { raw.lastSent = data }, request: async () => Uint8Array.of(1),
+          destroy() { raw.connected = false; raw.emit('close') } })
+        return raw
+      } } })
+    try {
+      if (kind === 'webtransport') client.connectWebTransport('remote', 'https://relay.invalid')
+      else client.connect('remote', 'test')
+      raw.emit('connect'); await tick()
+      assert.equal(client.getPeer('remote'), undefined)
+      resolveBinding({ peerId: 'remote', namespace, suite: PQ_SESSION_SUITE }); await tick()
+      assert.ok(client.getPeer('remote'))
+      client.getPeer('remote').send(Uint8Array.of(7), 'id'); await tick()
+      assert.deepEqual(raw.lastSent, Uint8Array.of(42, 7))
+      assert.throws(() => client.onCircuit('plaintext-app', () => {}), /forbidden/)
+      await assert.rejects(client.circuitRequest('remote', 'plaintext-app'), /forbidden/)
+    } finally { await client.close() }
+  }
 })

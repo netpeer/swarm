@@ -986,6 +986,10 @@ export default class Client {
   }
 
   reconnect(peerId, star, initiator = false) {
+    if (this.#security) {
+      const previous = this.#connections[peerId]
+      if (previous) { this.#sessions.get(previous)?.destroy(); this.#secureFrames.get(previous)?.destroy(); previous.destroy() }
+    }
     delete this.#connections[peerId]
     debug(`reconnecting to peer ${peerId}`)
     return this.connect(peerId, star, initiator)
@@ -1353,6 +1357,7 @@ export default class Client {
 
   #peerData = (peer, data) => {
     if (this.#security) {
+      if (this.#connections[peer.peerId] !== peer) return
       try {
         const complete = this.#secureFrames.get(peer)?.receive(data)
         if (complete) this.#noticeMessage(complete.data, complete.id, peer.peerId, peer)
