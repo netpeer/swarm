@@ -14,7 +14,11 @@ export default [
       'src/client/circuit-peer.ts',
       'src/client/webtransport-peer.ts',
       'src/client/client.ts',
-      'src/client/peer.ts'
+      'src/client/peer.ts',
+      'src/client/pq-tls.ts',
+      'src/client/pq-discovery.ts',
+      'src/client/pq-discovery-store.ts',
+      'src/client/pq-public-endpoint.ts'
     ],
     output: [
       {
@@ -32,7 +36,13 @@ export default [
       'pako',
       'websocket',
       'node:crypto',
-      'node:http'
+      'node:http',
+      'node:events',
+      'node:tls',
+      'node:net',
+      'node:fs',
+      'node:fs/promises',
+      'node:path'
     ]
   },
   {

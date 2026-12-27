@@ -21,6 +21,30 @@
     "./browser": {
       "import": "./exports/browser/client.js",
       "types": "./exports/client/client.d.ts"
+    },
+    "./pq-tls": {
+      "node": {
+        "types": "./exports/client/pq-tls.d.ts",
+        "import": "./exports/pq-tls.js"
+      }
+    },
+    "./pq-discovery": {
+      "node": {
+        "types": "./exports/client/pq-discovery.d.ts",
+        "import": "./exports/pq-discovery.js"
+      }
+    },
+    "./pq-public-endpoint": {
+      "node": {
+        "types": "./exports/client/pq-public-endpoint.d.ts",
+        "import": "./exports/pq-public-endpoint.js"
+      }
+    },
+    "./pq-discovery-store": {
+      "node": {
+        "types": "./exports/client/pq-discovery-store.d.ts",
+        "import": "./exports/pq-discovery-store.js"
+      }
     }
   },
   "browser": "./exports/browser/client.js",
@@ -35,7 +59,9 @@
     "relay-config.js",
     "relay-service.js",
     "hosted-star.js",
-    "run-webtransport.js"
+    "run-webtransport.js",
+    "docs/private-pq-tls.md",
+    "docs/pq-discovery-trust.md"
   ],
   "type": "module",
   "engines": {
@@ -61,7 +87,10 @@
     "test:unit": "node ./test/unit-latency.js",
     "test:integration": "node ./test/run-all.js --integration-only",
     "benchmark:wrtc": "node ./test/benchmark-wrtc.js",
-    "benchmark:webtransport": "node ./test/benchmark-webtransport.js"
+    "benchmark:webtransport": "node ./test/benchmark-webtransport.js",
+    "test:pq-tls": "node --test test/pq-tls.test.js",
+    "test:pq-discovery": "node --test test/pq-discovery.test.js",
+    "test:pq-public-endpoint": "node --test test/pq-public-endpoint.test.js"
   },
   "description": "peer discovery client & server",
   "repository": "https://github.com/netpeer/swarm",

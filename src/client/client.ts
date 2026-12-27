@@ -204,6 +204,9 @@ export default class Client {
   constructor(options: Options) {
     if (!globalThis.pubsub) globalThis.pubsub = new PubSub()
     assertNetworkOptions(options)
+    const requested = options.transport as {kind?:string; kinds?:string[]; pqTls?:unknown} | undefined
+    if (requested && (requested.kind === 'pq-tls' || requested.kinds?.includes('pq-tls') || requested.pqTls !== undefined))
+      throw new Error('Pinned PQ TLS is a separate Node-only client; refusing classical fallback')
     const { peerId, network, protocolVersion, connectEvent, stars } = {
       ...defaultOptions,
       ...options
