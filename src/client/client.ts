@@ -547,9 +547,12 @@ export default class Client {
     this.#starPeers.get(star)?.delete(id)
     const connection=this.#connections[id]
     if(!connection)return
-    // A healthy direct session is independent of discovery. Its own close
-    // event, not a discovery notification on one Star, ends that session.
-    if(connection.connected&&this.#peerTransportKinds.get(id)!=='circuit')return
+    // Explicit peer departure differs from losing our Star connection.
+    // Preserve the session while another live Star still lists the peer.
+    // Otherwise retire even a seemingly connected direct handle: an abrupt
+    // process exit may leave WebRTC marked connected until ICE times out,
+    // blocking authentication when the same PQ identity registers again.
+    // #dropStar handles discovery outages separately and preserves direct links.
     if(this.#connectedStars().some(url=>this.#starPeers.get(this.#stars[url])?.has(id)))return
     this.#clearTransportAttempt(id);connection.destroy()
     if(this.#connections[id]===connection){delete this.#connections[id];this.#peerTransportKinds.delete(id)}
