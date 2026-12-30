@@ -28,5 +28,6 @@ jobs:
       - run: npm test
       - run: npm run test:http3
       - run: npm run test:auto
+      - run: npm run test:star-recovery
       - name: Stage with provenance for maintainer approval
         run: npm stage publish --access public --provenance

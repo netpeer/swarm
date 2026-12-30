@@ -13,6 +13,7 @@ export class StarConnection {
   #handlers = new Map<string,Set<(value: any) => any>>()
   #pending = new Map<string,{resolve:Function;reject:Function;timer:ReturnType<typeof setTimeout>}>()
   #intentional = false
+  #closing?: Promise<void>
   readonly url: string
   pubsub = {
     subscribe: (topic: string, handler: (value: any) => any) => {
@@ -75,9 +76,17 @@ export class StarConnection {
       try { this.send({...value,id}) } catch(error) { clearTimeout(timer); this.#pending.delete(id); reject(error) }
     })
   }
-  close(code = 1000) {
+  close(code = 1000):Promise<void> {
     this.#intentional = true
-    // Native browser/Node WebSocket only permits 1000 or application codes.
-    this.#socket?.close(code === 1000 || (Number.isInteger(code) && code >= 3000 && code <= 4999) ? code : 1000)
+    if(this.#closing)return this.#closing
+    const socket=this.#socket
+    if(!socket||socket.readyState===WebSocket.CLOSED)return Promise.resolve()
+    this.#closing=new Promise<void>(resolve=>{
+      const finish=()=>{clearTimeout(timer);socket.removeEventListener('close',finish);resolve()}
+      const timer=setTimeout(finish,2000)
+      socket.addEventListener('close',finish,{once:true})
+      try{socket.close(code===1000||(Number.isInteger(code)&&code>=3000&&code<=4999)?code:1000)}catch{finish()}
+    })
+    return this.#closing
   }
 }

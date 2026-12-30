@@ -1,6 +1,6 @@
 {
   "name": "@netpeer/swarm",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "exports": {
     "./pq-session": {
       "import": "./exports/pq-session-provider.js",
@@ -57,7 +57,7 @@
     "c": "rollup -c",
     "w": "rollup -c -w",
     "build": "rollup -c",
-    "prepack": "npm run build && npm run test:transport && npm run test:config && npm run test:namespaces",
+    "prepack": "npm run build && npm run test:transport && npm run test:config && npm run test:namespaces && npm run test:star-recovery",
     "start": "node ./run-server.js",
     "start:webtransport": "node ./run-webtransport.js",
     "start:star": "node ./run-server.js",
@@ -71,7 +71,8 @@
     "test:unit": "node ./test/unit-latency.js",
     "test:integration": "node ./test/run-all.js --integration-only",
     "benchmark:wrtc": "node ./test/benchmark-wrtc.js",
-    "benchmark:webtransport": "node ./test/benchmark-webtransport.js"
+    "benchmark:webtransport": "node ./test/benchmark-webtransport.js",
+    "test:star-recovery": "node --test test/star-recovery.test.js"
   },
   "description": "peer discovery client & server",
   "repository": "https://github.com/netpeer/swarm",

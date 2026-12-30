@@ -28,3 +28,5 @@ jobs:
           node --test test/pq-browser.test.js
       - run: npm run test:http3
       - run: npm run test:auto
+      - name: Star registration recovery and direct PQ session continuity
+        run: npm run test:star-recovery

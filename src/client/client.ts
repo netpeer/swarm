@@ -148,6 +148,16 @@ export default class Client {
   #starListeners: {
     [index: string]: { topic: string; handler: (...args: any[]) => void }[]
   } = {}
+  #registeredStars = new Set<string>()
+  #starPeers = new WeakMap<object,Set<string>>()
+  #starTasks = new Map<string,Promise<StarConnection>>()
+  #starRecoveryTimers = new Map<string,ReturnType<typeof setTimeout>>()
+  #starRecoveryAttempts = new Map<string,number>()
+  #starPings = new Set<StarConnection>()
+  #starHealthTimer?: ReturnType<typeof setInterval>
+  #starGeneration = 0
+  #closed = false
+  #recoverStars = false
   #reinitLock: Promise<void> | null = null
   #connectEvent = 'peer:connected'
   #supportedTransports: Set<ClientTransportKind> = new Set(['webrtc'])
@@ -289,78 +299,124 @@ export default class Client {
    * It closes existing connections and reconnects to configured stars.
    */
   async reinit() {
-    // avoid concurrent reinit runs
     if (this.#reinitLock) return this.#reinitLock
     this.#reinitLock = (async () => {
-      debug('reinit: start')
+      const generation = this.#starGeneration
       try {
         await this.close()
-        this.#stars = {}
-        this.#connections = {}
-
-        for (const star of this.starsConfig) {
-          try {
-            await this.setupStar(star)
-          } catch (e) {
-            // If last star fails and none connected, surface error
-            if (Object.keys(this.#stars).length === 0)
-              throw new Error(`No star available to connect`)
-          }
-        }
-      } finally {
-        debug('reinit: done')
-        this.#reinitLock = null
-      }
+        if (this.#starGeneration !== generation + 1) throw new Error('Client closed during reinitialization')
+        this.#closed = false
+        await this.#connectAllStars()
+      } finally { this.#reinitLock = null }
     })()
-
     return this.#reinitLock
   }
 
-  async setupStar(star) {
-    const { retries, factor, minTimeout, maxTimeout } = this.#retryOptions
+  #isRegisteredStar(star:string,connection=this.#stars[star]) {
+    return !!connection && this.#stars[star]===connection && this.#registeredStars.has(star) && connection.connectionState()==='open'
+  }
+  #connectedStars() { return [...this.#registeredStars].filter(star=>this.#isRegisteredStar(star)) }
 
-    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-
-    let attempt = 0
-    let lastErr
-    while (attempt <= retries) {
-      try {
-        const client = new StarConnection(star)
-        this.#stars[star] = await client.init()
-        this.setupStarListeners(this.#stars[star], star)
-        const registered = await this.#stars[star].request({
-          url: 'join',
-          params: {
-            namespace: this.namespace,
-            peerId: this.peerId,
-            transport: {
-              kind: this.#preferredTransportKind,
-              kinds: [...this.#supportedTransports]
-            }
-          }
-        })
-        if (!registered?.registered || namespaceKey(registered.namespace) !== namespaceKey(this.namespace)) throw new Error('Star namespace registration mismatch')
-        globalThis.pubsub.publishVerbose('star:connected', star)
-        debug(`setupStar ${star} succeeded`)
-        return this.#stars[star]
-      } catch (e) {
-        this.#stars[star]?.close()
-        delete this.#stars[star]
-        lastErr = e
-        attempt += 1
-        if (attempt > retries) break
-        const delay = Math.min(
-          maxTimeout,
-          Math.round(minTimeout * Math.pow(factor, attempt - 1))
-        )
-        debug(
-          `setupStar ${star} failed, retrying in ${delay}ms (attempt ${attempt})`
-        )
-        // eslint-disable-next-line no-await-in-loop
-        await sleep(delay)
+  #dropStar(star:string,connection:StarConnection) {
+    if(this.#stars[star]!==connection)return
+    const wasRegistered=this.#registeredStars.delete(star)
+    for(const {topic,handler} of this.#starListeners[star]??[])connection.pubsub.unsubscribe(topic,handler)
+    delete this.#starListeners[star];delete this.#stars[star]
+    this.#starPeers.delete(connection);this.#starPings.delete(connection)
+    for(const [id,pending] of this.#pendingCircuitRequests)if(pending.starConnection===connection){
+      clearTimeout(pending.timeout);this.#pendingCircuitRequests.delete(id);pending.reject(new Error('Star connection lost'))
+    }
+    connection.close()
+    // Circuit peers cannot outlive their last registered relay. Drop stale
+    // circuit handles and negotiations, but preserve established direct links.
+    if(wasRegistered&&!this.#connectedStars().length){
+      for(const id of this.#peerTransportAttempts.keys()){
+        this.#clearTransportAttempt(id)
+        const peer=this.#connections[id]
+        if(peer&&!peer.connected)peer.destroy()
+      }
+      for(const [id,peer] of Object.entries(this.#connections))if(this.#peerTransportKinds.get(id)==='circuit'){
+        this.#clearTransportAttempt(id);peer.destroy()
+        if(this.#connections[id]===peer){delete this.#connections[id];this.#peerTransportKinds.delete(id)}
       }
     }
+  }
 
+  #scheduleStarRecovery(star:string) {
+    if(this.#closed||!this.#recoverStars||!this.starsConfig.includes(star)||this.#isRegisteredStar(star)||this.#starRecoveryTimers.has(star))return
+    const generation=this.#starGeneration,attempt=this.#starRecoveryAttempts.get(star)??0
+    const delay=Math.min(30000,1000*Math.pow(2,Math.min(attempt,5)))+Math.floor(Math.random()*250)
+    this.#starRecoveryAttempts.set(star,attempt+1)
+    const timer=setTimeout(()=>{
+      this.#starRecoveryTimers.delete(star)
+      if(this.#closed||this.#starGeneration!==generation)return
+      void this.setupStar(star).catch(()=>this.#scheduleStarRecovery(star))
+    },delay)
+    this.#starRecoveryTimers.set(star,timer)
+  }
+
+  #starHealth() {
+    if(this.#closed)return
+    for(const star of this.starsConfig){
+      const connection=this.#stars[star]
+      if(!this.#isRegisteredStar(star,connection)){
+        if(connection&&this.#registeredStars.has(star))this.#dropStar(star,connection)
+        this.#scheduleStarRecovery(star);continue
+      }
+      if(this.#starPings.has(connection))continue
+      this.#starPings.add(connection)
+      void connection.request({url:'ping'},5000).then(value=>{
+        if(typeof value!=='number'||!Number.isFinite(value))throw new Error('Invalid Star heartbeat')
+      }).catch(()=>{
+        if(this.#stars[star]===connection){this.#dropStar(star,connection);this.#scheduleStarRecovery(star)}
+      }).finally(()=>this.#starPings.delete(connection))
+    }
+  }
+
+  async #connectAllStars() {
+    const generation=this.#starGeneration
+    const results=await Promise.allSettled(this.starsConfig.map(star=>this.setupStar(star)))
+    if(this.#closed||generation!==this.#starGeneration)throw new Error('Client closed during Star registration')
+    if(this.starsConfig.length&&!this.#connectedStars().length){
+      const rejected=results.find(r=>r.status==='rejected') as PromiseRejectedResult|undefined
+      throw new Error('No star available to connect',{cause:rejected?.reason})
+    }
+    this.#recoverStars=true
+    if(this.starsConfig.length&&!this.#starHealthTimer)this.#starHealthTimer=setInterval(()=>this.#starHealth(),15000)
+    for(const star of this.starsConfig)if(!this.#isRegisteredStar(star))this.#scheduleStarRecovery(star)
+  }
+
+  setupStar(star:string):Promise<StarConnection> {
+    if(this.#closed)return Promise.reject(new Error('Client is closed'))
+    if(this.#isRegisteredStar(star))return Promise.resolve(this.#stars[star])
+    const existing=this.#starTasks.get(star);if(existing)return existing
+    const generation=this.#starGeneration
+    const task=this.#connectStar(star,generation).finally(()=>{if(this.#starTasks.get(star)===task)this.#starTasks.delete(star)})
+    this.#starTasks.set(star,task);return task
+  }
+  async #connectStar(star:string,generation:number) {
+    const {retries,factor,minTimeout,maxTimeout}=this.#retryOptions
+    let lastErr:unknown
+    for(let attempt=0;attempt<=retries;attempt++){
+      if(this.#closed||generation!==this.#starGeneration)throw new Error('Client closed during Star registration')
+      const client=new StarConnection(star)
+      this.#stars[star]=client
+      try{
+        await client.init()
+        if(this.#closed||generation!==this.#starGeneration||this.#stars[star]!==client)throw new Error('Obsolete Star connection')
+        this.setupStarListeners(client,star)
+        const registered=await client.request({url:'join',params:{namespace:this.namespace,peerId:this.peerId,transport:{kind:this.#preferredTransportKind,kinds:[...this.#supportedTransports]}}})
+        if(!registered?.registered||namespaceKey(registered.namespace)!==namespaceKey(this.namespace))throw new Error('Star namespace registration mismatch')
+        if(this.#closed||generation!==this.#starGeneration||this.#stars[star]!==client||client.connectionState()!=='open')throw new Error('Obsolete Star registration')
+        this.#registeredStars.add(star);this.#starRecoveryAttempts.delete(star)
+        const timer=this.#starRecoveryTimers.get(star);if(timer)clearTimeout(timer);this.#starRecoveryTimers.delete(star)
+        globalThis.pubsub.publishVerbose('star:connected',star)
+        return client
+      }catch(error){
+        this.#dropStar(star,client);client.close();lastErr=error
+        if(attempt<retries&&!this.#closed&&generation===this.#starGeneration)await new Promise(r=>setTimeout(r,Math.min(maxTimeout,Math.round(minTimeout*Math.pow(factor,attempt)))))
+      }
+    }
     throw lastErr
   }
 
@@ -386,17 +442,7 @@ export default class Client {
       ).__swarmWrtcImpl = backend
     }
 
-    for (const star of this.starsConfig) {
-      try {
-        await this.setupStar(star)
-      } catch (e) {
-        if (
-          this.starsConfig.indexOf(star) === this.starsConfig.length - 1 &&
-          !Object.values(this.#stars).some(client => client.connectionState() === 'open')
-        )
-          throw new Error('No star available to connect', {cause:e})
-      }
-    }
+    await this.#connectAllStars()
     if (globalThis.process?.versions?.node) {
       process.on('SIGINT', async () => {
         process.stdin.resume()
@@ -442,7 +488,7 @@ export default class Client {
     const onPeerJoined = (id) => this.#peerJoined(id, starConnection)
     const onPeerLeft = (id) => this.#peerLeft(id, starConnection)
     const onStarJoined = this.#starJoined
-    const onStarLeft = this.#starLeft
+    const onStarLeft = (id) => this.#starLeft(starId,starConnection,id)
     const onSignal = (message) => this.#inComingSignal(message, starConnection)
     const onCircuit = (message) =>
       this.#inComingCircuit(message, starConnection)
@@ -489,45 +535,24 @@ export default class Client {
     ]
   }
 
-  #starJoined = (id) => {
-    if (this.#stars[id]) {
-      this.#stars[id].close(0)
-      delete this.#stars[id]
-    }
-    console.log(`star ${id} joined`)
+  #starJoined = (id) => { debug(`star ${id} joined`) }
+  #starLeft = (star:string,connection:StarConnection,id:string) => {
+    // Only the actual socket's loss counts; remote Star notifications cannot
+    // evict a live registration and stale callbacks cannot close its successor.
+    if(id!==star||this.#stars[star]!==connection||connection.connectionState()==='open')return
+    this.#dropStar(star,connection);this.#scheduleStarRecovery(star)
   }
-
-  #starLeft = async (id) => {
-    if (this.#stars[id]) {
-      this.#stars[id].close(0)
-      delete this.#stars[id]
-    }
-
-    // if we lost all stars, try to reconnect to configured stars with backoff
-    if (Object.keys(this.#stars).length === 0) {
-      for (const star of this.starsConfig) {
-        try {
-          await this.setupStar(star)
-          // stop at first success
-          return
-        } catch (e) {
-          debug(`reconnect star ${star} failed: ${e.message || e}`)
-          if (this.starsConfig.indexOf(star) === this.starsConfig.length - 1)
-            throw new Error(`No star available to connect`)
-        }
-      }
-    }
-    debug(`star ${id} left`)
-  }
-
-  #peerLeft = (peer, star) => {
-    const id = peer.peerId || peer
-
-    if (this.#connections[id]) {
-      this.#connections[id].destroy()
-      delete this.#connections[id]
-    }
-    debug(`peer ${id} left`)
+  #peerLeft = (peer,star) => {
+    const id=peer.peerId||peer
+    this.#starPeers.get(star)?.delete(id)
+    const connection=this.#connections[id]
+    if(!connection)return
+    // A healthy direct session is independent of discovery. Its own close
+    // event, not a discovery notification on one Star, ends that session.
+    if(connection.connected&&this.#peerTransportKinds.get(id)!=='circuit')return
+    if(this.#connectedStars().some(url=>this.#starPeers.get(this.#stars[url])?.has(id)))return
+    this.#clearTransportAttempt(id);connection.destroy()
+    if(this.#connections[id]===connection){delete this.#connections[id];this.#peerTransportKinds.delete(id)}
   }
 
   #normalizeTransportKinds(kinds: unknown): ClientTransportKind[] {
@@ -826,9 +851,9 @@ export default class Client {
     return `circuit-${Date.now()}-${Math.random().toString(16).slice(2)}`
   }
 
-  #pickStarConnection() {
-    const entries = Object.values(this.#stars)
-    return entries.find((client) => client?.connectionState?.() === 'open')
+  #pickStarConnection(peerId?:string) {
+    const entries=this.#connectedStars().map(star=>this.#stars[star])
+    return (peerId&&entries.find(client=>this.#starPeers.get(client)?.has(peerId)))||entries[0]
   }
 
   #sendCircuit(starConnection, payload: CircuitRequestPayload) {
@@ -864,7 +889,7 @@ export default class Client {
   ): Promise<unknown> {
     if (this.#security && method !== this.#fallbackCircuitMethod && method !== 'swarm:fallback:hello')
       return Promise.reject(new Error('Unprotected circuit requests are forbidden with required PQ sessions'))
-    const starConnection = this.#pickStarConnection()
+    const starConnection = this.#pickStarConnection(peerId)
     if (!starConnection) {
       return Promise.reject(
         new Error('no connected star available for circuit request')
@@ -1162,6 +1187,8 @@ export default class Client {
     const { peerId, transport } = normalized
     const version = normalized.version
     if (this.peerId === peerId) return
+    if(!this.#starPeers.has(star))this.#starPeers.set(star,new Set())
+    this.#starPeers.get(star)!.add(peerId)
 
     // Stars can announce the same peer more than once while its transport is
     // still negotiating. Keep that connection/attempt alive; destroying it
@@ -1236,9 +1263,8 @@ export default class Client {
   }
 
   #peerSignal = (peer, signal, star, version) => {
-    let client = this.#stars[star]
-    if (!client) client = this.#stars[Object.keys(this.#stars)[0]]
-
+    const client = (typeof star==='string'&&this.#isRegisteredStar(star)?this.#stars[star]:star instanceof StarConnection&&this.#isRegisteredStar(star.url,star)?star:undefined)||this.#pickStarConnection(peer.peerId)
+    if(!client)return
     client.send({
       url: 'signal',
       params: {
@@ -1513,56 +1539,25 @@ export default class Client {
   }
 
   async close() {
-    for (const pending of this.#pendingCircuitRequests.values()) {
-      clearTimeout(pending.timeout)
-      pending.reject(new Error('client closed'))
-    }
+    this.#closed=true;this.#recoverStars=false;this.#starGeneration++
+    if(this.#starHealthTimer)clearInterval(this.#starHealthTimer)
+    this.#starHealthTimer=undefined
+    for(const timer of this.#starRecoveryTimers.values())clearTimeout(timer)
+    this.#starRecoveryTimers.clear();this.#starRecoveryAttempts.clear();this.#starTasks.clear()
+    for(const pending of this.#pendingCircuitRequests.values()){clearTimeout(pending.timeout);pending.reject(new Error('client closed'))}
     this.#pendingCircuitRequests.clear()
-    for (const peerId of this.#peerTransportAttempts.keys()) {
-      this.#clearTransportAttempt(peerId)
+    for(const peerId of this.#peerTransportAttempts.keys())this.#clearTransportAttempt(peerId)
+    const closures:Promise<unknown>[]=[]
+    for(const [id,peer] of Object.entries(this.#connections)){
+      try{closures.push(Promise.resolve(peer.destroy()))}catch{}
+      if(this.#connections[id]===peer)delete this.#connections[id]
+      this.#peerTransportKinds.delete(id)
     }
-
-    for (const peerId in this.#connections) {
-      const peer = this.#connections[peerId]
-      if (peer) {
-        peer.destroy()
-        delete this.#connections[peerId]
-      }
+    for(const [star,connection] of Object.entries(this.#stars)){
+      if(this.#isRegisteredStar(star,connection))try{connection.send({url:'leave',params:this.peerId})}catch{}
+      this.#dropStar(star,connection);closures.push(connection.close())
     }
-    for (const star in this.#stars) {
-      // unsubscribe handlers we registered earlier
-      const listeners = this.#starListeners[star]
-      if (listeners && listeners.length) {
-        for (const { topic, handler } of listeners) {
-          try {
-            this.#stars[star].pubsub.unsubscribe(topic, handler)
-          } catch (e) {
-            // ignore
-          }
-        }
-      }
-      if (this.#stars[star].connectionState() === 'open') {
-        await this.#stars[star].send({ url: 'leave', params: this.peerId })
-      }
-    }
-
-    const peerClosers = Object.values(this.#connections).map((connection) => {
-      try {
-        // destroy() may be sync or return a promise
-        return connection.destroy()
-      } catch (e) {
-        return undefined
-      }
-    })
-
-    const starClosers = Object.values(this.#stars).map((connection) => {
-      try {
-        return connection.close(0)
-      } catch (e) {
-        return undefined
-      }
-    })
-
-    return Promise.allSettled([...peerClosers, ...starClosers])
+    this.#registeredStars.clear();this.#starPings.clear()
+    return Promise.allSettled(closures)
   }
 }
